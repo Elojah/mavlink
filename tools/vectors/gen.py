@@ -1,0 +1,140 @@
+"""Writes testdata/pymavlink.txt: random messages of every dialect, as pymavlink, MAVLink's reference implementation,
+frames them.
+
+Run by `make vectors` as `gen.py PYMAVLINK_PARENT XML_DIR OUT_DIR`: the first is the directory holding the pymavlink
+checkout, fetched at a pinned commit, which goes first on sys.path. pymavlink's own generator runs on the definitions
+tools/mavgen reads, at tools/mavgen/xml/REF, into OUT_DIR, so that both sides share them: ardupilotmega.xml includes
+every other. The output only changes with the seed, this script, pymavlink or the definitions.
+
+Each line is a frame: its kind, its bytes in hex, the message's name, then each field, in the definition's order, as
+name=value. Kinds:
+- v2: MAVLink 2, payload truncated of its trailing zeros;
+- v1: MAVLink 1, from pymavlink's 1.0 generator, which leaves extensions out, for IDs up to 255;
+- signed: MAVLink 2, signed with KEY on link 1, from TIMESTAMP on, one more per frame.
+
+Values: integers in decimal, floats as their IEEE 754 bits in hex, strings as their bytes in hex, arrays as their
+elements separated by commas. A field is zero a quarter of the time, so that truncation cuts payloads short, and
+extensions are often left out whole. Floats are random bits, but NaN and infinities, which compare unequal or print
+alike.
+"""
+
+import contextlib
+import importlib.util
+import os
+import random
+import string
+import struct
+import sys
+
+SEED = 2009
+KEY = bytes(range(32))
+TIMESTAMP = 300_000_000_000_000  # 2024, in 10us since 2015
+SIGNED_EVERY = 4  # frames, among the v2 ones
+CHARS = (string.ascii_letters + string.digits).encode()
+
+LIMITS = {
+    "uint8_t": (0, 0xFF),
+    "int8_t": (-0x80, 0x7F),
+    "uint16_t": (0, 0xFFFF),
+    "int16_t": (-0x8000, 0x7FFF),
+    "uint32_t": (0, 0xFFFFFFFF),
+    "int32_t": (-0x80000000, 0x7FFFFFFF),
+    "uint64_t": (0, 0xFFFFFFFFFFFFFFFF),
+    "int64_t": (-0x8000000000000000, 0x7FFFFFFFFFFFFFFF),
+}
+FLOATS = {"float": ("<I", "<f", 32), "double": ("<Q", "<d", 64)}
+
+
+def generate(mavgen, xml, out, protocol):
+    """Generates pymavlink's module for xml, in protocol, and imports it."""
+    name = "mavlink_v%s" % protocol.replace(".", "")
+    path = os.path.join(out, name + ".py")
+    opts = mavgen.Opts(path, wire_protocol=protocol, language="Python3", validate=False)
+    with contextlib.redirect_stdout(sys.stderr):  # its progress, out of the vectors
+        mavgen.mavgen(opts, [xml])
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def scalar(rng, typ):
+    """Returns a random value of typ, and how it is written."""
+    if rng.random() < 0.25:
+        return 0, "0"
+    if typ in FLOATS:
+        bits_format, float_format, n = FLOATS[typ]
+        while True:
+            bits = rng.getrandbits(n)
+            (v,) = struct.unpack(float_format, struct.pack(bits_format, bits))
+            if v == v and v not in (float("inf"), float("-inf")):
+                return v, "%x" % bits
+    if typ == "char":
+        v = rng.choice(CHARS)
+        return v, str(v)
+    lo, hi = LIMITS[typ]
+    v = rng.randint(lo, hi)
+    return v, str(v)
+
+
+def field_lengths(cls):
+    """Returns the array length of each of cls's fields, in the definition's order, 0 for a scalar."""
+    lengths = dict(zip(cls.ordered_fieldnames, cls.array_lengths))
+    return [lengths[name] for name in cls.fieldnames]
+
+
+def values(rng, cls):
+    """Returns random values of cls's fields, by name, and how each is written."""
+    args, text = {}, {}
+    for name, typ, n in zip(cls.fieldnames, cls.fieldtypes, field_lengths(cls)):
+        if typ == "char" and n > 0:
+            s = b"" if rng.random() < 0.25 else bytes(rng.choice(CHARS) for _ in range(rng.randint(1, n)))
+            args[name], text[name] = s, s.hex()
+        elif n > 0:
+            elems = [scalar(rng, typ) for _ in range(n)]
+            args[name], text[name] = [v for v, _ in elems], ",".join(t for _, t in elems)
+        else:
+            args[name], text[name] = scalar(rng, typ)
+    return args, text
+
+
+def frame(rng, mav, cls, args):
+    """Returns the frame of a message of cls holding args, from a random system, component and sequence number."""
+    mav.srcSystem, mav.srcComponent, mav.seq = rng.randint(1, 255), rng.randint(0, 255), rng.randint(0, 255)
+    return cls(**args).pack(mav)
+
+
+def main():
+    parent, xml_dir, out = sys.argv[1], sys.argv[2], sys.argv[3]
+    sys.path.insert(0, parent)
+    from pymavlink.generator import mavgen
+
+    os.makedirs(out)
+    xml = os.path.join(xml_dir, "ardupilotmega.xml")
+    v2, v1 = generate(mavgen, xml, out, "2.0"), generate(mavgen, xml, out, "1.0")
+    rng = random.Random(SEED)
+
+    mav2, mav1, signer = v2.MAVLink(None), v1.MAVLink(None), v2.MAVLink(None)
+    signer.signing.secret_key = KEY
+    signer.signing.link_id = 1
+    signer.signing.timestamp = TIMESTAMP
+    signer.signing.sign_outgoing = True
+
+    print("# Generated by tools/vectors/gen.py with pymavlink. DO NOT EDIT.")
+    print("# signed: key %s, link 1, timestamps from %d" % (KEY.hex(), TIMESTAMP))
+    for i, msg_id in enumerate(sorted(v2.mavlink_map)):
+        cls = v2.mavlink_map[msg_id]
+        args, text = values(rng, cls)
+        fields = " ".join("%s=%s" % (name, text[name]) for name in cls.fieldnames)
+        print("v2 %s %s %s" % (frame(rng, mav2, cls, args).hex(), cls.msgname, fields))
+        if i % SIGNED_EVERY == 0:
+            print("signed %s %s %s" % (frame(rng, signer, cls, args).hex(), cls.msgname, fields))
+        if msg_id in v1.mavlink_map:
+            cls1 = v1.mavlink_map[msg_id]
+            base = {name: args[name] for name in cls1.fieldnames}
+            fields1 = " ".join("%s=%s" % (name, text[name]) for name in cls1.fieldnames)
+            print("v1 %s %s %s" % (frame(rng, mav1, cls1, base).hex(), cls1.msgname, fields1))
+
+
+if __name__ == "__main__":
+    main()
