@@ -13,6 +13,11 @@
 // reflection or allocation, but for strings. An enum is an integer type, its String the entry's name in MAVLink,
 // MAV_TYPE_QUADROTOR, and its constants Go names, MavTypeQuadrotor. Dialect is the package's mavlink.Dialect.
 //
+// AppendText and AppendJSON write a message of the dialect, or of one it includes, as text, name=value separated by
+// spaces, or as a JSON object, each field under its name in the definition, in its order. Lookup finds an enum entry by
+// its name in MAVLink, across the dialect and those it includes, which an enum's String, its own package's, does not:
+// ardupilotmega.Lookup("MAV_CMD_DO_AUX_FUNCTION") is MAV_CMD 218, that common.MavCmd(218).String() does not name.
+//
 // The generated code is MIT licensed, under MAVLink's notice in COPYING.
 package dialect
 

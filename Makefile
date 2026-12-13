@@ -17,8 +17,10 @@ FUZZ_TIME         ?= 30s
 FUZZ_TARGETS       = .:FuzzReader .:FuzzUnmarshal ./vehicle:FuzzVehicle
 
 # The modules tidy, lint and test cover. tools/mavgen is one of its own, so that the XML it reads stays out of the
-# library's module, and bench another, so that gomavlib, which it compares the library with, stays out of its go.mod.
-MODULES            = . tools/mavgen bench
+# library's module, bench another, so that gomavlib, which it compares the library with, stays out of its go.mod, and
+# so are the commands, so that pflag and x/sys do.
+CMDS               = cmd/mavlinkd cmd/mavlink
+MODULES            = . tools/mavgen bench $(CMDS)
 
 # MAVLink's message definitions, which dialects vendors at DIALECTS_REF.
 DIALECTS_REPO      = https://github.com/mavlink/mavlink
@@ -145,6 +147,12 @@ tinygo-build: ## Build each example with TinyGo for TINYGO_TARGET (pico), withou
 		echo "$(M) $$e"; \
 		$(TINYGO) build -target=$(TINYGO_TARGET) -size short -o "$$out/main.elf" ./$$e; \
 	done
+
+# Install
+.PHONY: install
+install: ## Install the commands, mavlinkd and mavlink, in GOBIN
+	$(info $(M) running go install) @
+	$Q for m in $(CMDS); do $(GO) install -C $$m . || exit 1; done
 
 # Fuzz
 .PHONY: fuzz

@@ -1,6 +1,7 @@
 package dialect_test
 
 import (
+	"encoding/json"
 	"errors"
 	"math"
 	"math/rand/v2"
@@ -24,6 +25,15 @@ var dialects = map[string]mavlink.Dialect{
 	"minimal": minimal.Dialect, "standard": standard.Dialect, "common": common.Dialect,
 	"ardupilotmega": ardupilotmega.Dialect, "uavionix": uavionix.Dialect, "icarous": icarous.Dialect,
 	"loweheiser": loweheiser.Dialect, "cubepilot": cubepilot.Dialect, "csairlink": csairlink.Dialect,
+}
+
+// appends are each dialect's AppendText and AppendJSON.
+var appends = map[string][2]func([]byte, mavlink.Message) ([]byte, bool){
+	"minimal": {minimal.AppendText, minimal.AppendJSON}, "standard": {standard.AppendText, standard.AppendJSON},
+	"common": {common.AppendText, common.AppendJSON}, "ardupilotmega": {ardupilotmega.AppendText, ardupilotmega.AppendJSON},
+	"uavionix": {uavionix.AppendText, uavionix.AppendJSON}, "icarous": {icarous.AppendText, icarous.AppendJSON},
+	"loweheiser": {loweheiser.AppendText, loweheiser.AppendJSON},
+	"cubepilot":  {cubepilot.AppendText, cubepilot.AppendJSON}, "csairlink": {csairlink.AppendText, csairlink.AppendJSON},
 }
 
 // A dialect includes what it includes: one type, from each package.
@@ -77,6 +87,125 @@ func TestDialects(t *testing.T) {
 				t.Error("unknown message found")
 			}
 		})
+	}
+}
+
+// Every message of every dialect has a text form and a JSON one, each holding every field: random values, strings
+// empty, so that no field holds a space.
+func TestDialects_Text(t *testing.T) {
+	t.Parallel()
+	for name, d := range dialects {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			rng := rand.New(rand.NewPCG(3, 4)) //nolint:gosec // A test needs no cryptographic randomness.
+			appendText, appendJSON := appends[name][0], appends[name][1]
+			for _, id := range d.IDs() {
+				info, _ := d.Info(id)
+				m := d.New(id)
+				randomize(rng, reflect.ValueOf(m).Elem())
+				n := reflect.TypeOf(m).Elem().NumField()
+
+				text, ok := appendText([]byte("x"), m)
+				fields := strings.Fields(string(text[1:]))
+				if !ok || string(text[:1]) != "x" || len(fields) != n {
+					t.Fatalf("%s: text %q, %t, want %d fields", info.Name, text, ok, n)
+				}
+				for _, f := range fields {
+					if name, _, found := strings.Cut(f, "="); !found || name == "" {
+						t.Fatalf("%s: field %q, want NAME=VALUE", info.Name, f)
+					}
+				}
+
+				js, ok := appendJSON(nil, m)
+				var object map[string]any
+				if err := json.Unmarshal(js, &object); !ok || err != nil || len(object) != n {
+					t.Fatalf("%s: JSON %s, %t: %v, want %d fields", info.Name, js, ok, err, n)
+				}
+			}
+		})
+	}
+	// A message of no dialect.
+	if b, ok := minimal.AppendText([]byte("x"), &common.Statustext{}); ok || string(b) != "x" {
+		t.Errorf("minimal formatted STATUSTEXT: %q, %t", b, ok)
+	}
+}
+
+func TestAppendText(t *testing.T) {
+	t.Parallel()
+	nan, inf := float32(math.NaN()), float32(math.Inf(1))
+	for _, tt := range []struct {
+		m          mavlink.Message
+		text, json string
+	}{
+		{
+			&common.Heartbeat{
+				Type: common.MavTypeQuadrotor, Autopilot: common.MavAutopilotArdupilotmega,
+				BaseMode: common.MavModeFlagSafetyArmed | common.MavModeFlagCustomModeEnabled, CustomMode: 4,
+				SystemStatus: common.MavStateActive, MavlinkVersion: 3,
+			},
+			"type=MAV_TYPE_QUADROTOR autopilot=MAV_AUTOPILOT_ARDUPILOTMEGA " +
+				"base_mode=MAV_MODE_FLAG_SAFETY_ARMED|MAV_MODE_FLAG_CUSTOM_MODE_ENABLED custom_mode=4 " +
+				"system_status=MAV_STATE_ACTIVE mavlink_version=3",
+			`{"type":"MAV_TYPE_QUADROTOR","autopilot":"MAV_AUTOPILOT_ARDUPILOTMEGA",` +
+				`"base_mode":"MAV_MODE_FLAG_SAFETY_ARMED|MAV_MODE_FLAG_CUSTOM_MODE_ENABLED","custom_mode":4,` +
+				`"system_status":"MAV_STATE_ACTIVE","mavlink_version":3}`,
+		},
+		{
+			&common.Statustext{Severity: common.MavSeverityWarning, Text: "say \"hi\"\n\x01\xff", Id: 7},
+			`severity=MAV_SEVERITY_WARNING text="say \"hi\"\n\x01\xff" id=7 chunk_seq=0`,
+			`{"severity":"MAV_SEVERITY_WARNING","text":"say \"hi\"\n\u0001\ufffd","id":7,"chunk_seq":0}`,
+		},
+		{
+			&common.SetAttitudeTarget{
+				TimeBootMs: 1, TargetSystem: 1, TargetComponent: 1, Q: [4]float32{1, 0, -0.5, 1e-7},
+				BodyYawRate: inf, Thrust: nan, ThrustBody: [3]float32{0.25, 0, 0},
+				TypeMask: common.AttitudeTargetTypemaskBodyRollRateIgnore | common.AttitudeTargetTypemaskThrottleIgnore,
+			},
+			"time_boot_ms=1 target_system=1 target_component=1 " +
+				"type_mask=ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE|ATTITUDE_TARGET_TYPEMASK_THROTTLE_IGNORE " +
+				"q=1,0,-0.5,1e-07 body_roll_rate=0 body_pitch_rate=0 body_yaw_rate=+Inf thrust=NaN thrust_body=0.25,0,0",
+			`{"time_boot_ms":1,"target_system":1,"target_component":1,` +
+				`"type_mask":"ATTITUDE_TARGET_TYPEMASK_BODY_ROLL_RATE_IGNORE|ATTITUDE_TARGET_TYPEMASK_THROTTLE_IGNORE",` +
+				`"q":[1,0,-0.5,1e-07],"body_roll_rate":0,"body_pitch_rate":0,"body_yaw_rate":null,"thrust":null,` +
+				`"thrust_body":[0.25,0,0]}`,
+		},
+	} {
+		// Through ardupilotmega, which passes common's messages on to common.
+		text, ok := ardupilotmega.AppendText(nil, tt.m)
+		if !ok || string(text) != tt.text {
+			t.Errorf("text:\ngot  %s, %t\nwant %s", text, ok, tt.text)
+		}
+		js, ok := ardupilotmega.AppendJSON(nil, tt.m)
+		if !ok || string(js) != tt.json || !json.Valid(js) {
+			t.Errorf("JSON:\ngot  %s, %t\nwant %s", js, ok, tt.json)
+		}
+	}
+}
+
+// Lookup finds the entries of a dialect's enums, its includes' included, and those it adds to them, with their enum.
+func TestLookup(t *testing.T) {
+	t.Parallel()
+	for _, tt := range []struct {
+		lookup func(string) (string, uint64, bool)
+		name   string
+		enum   string
+		value  uint64
+		ok     bool
+	}{
+		{common.Lookup, "MAV_PARAM_TYPE_REAL32", "MAV_PARAM_TYPE", 9, true},
+		{common.Lookup, "MAV_CMD_COMPONENT_ARM_DISARM", "MAV_CMD", 400, true},
+		{common.Lookup, "MAV_TYPE_QUADROTOR", "MAV_TYPE", 2, true},
+		{common.Lookup, "MAV_CMD_DO_AUX_FUNCTION", "", 0, false},
+		{ardupilotmega.Lookup, "MAV_CMD_DO_AUX_FUNCTION", "MAV_CMD", 218, true},
+		{ardupilotmega.Lookup, "MAV_CMD_DO_AUX_FUNCTION_SWITCH_LEVEL_HIGH", "MAV_CMD_DO_AUX_FUNCTION_SWITCH_LEVEL", 2, true},
+		{ardupilotmega.Lookup, "MAV_CMD_COMPONENT_ARM_DISARM", "MAV_CMD", 400, true},
+		{minimal.Lookup, "MAV_CMD_COMPONENT_ARM_DISARM", "", 0, false},
+		{ardupilotmega.Lookup, "mav_cmd_component_arm_disarm", "", 0, false},
+		{ardupilotmega.Lookup, "", "", 0, false},
+	} {
+		if enum, value, ok := tt.lookup(tt.name); enum != tt.enum || value != tt.value || ok != tt.ok {
+			t.Errorf("%s: got %s, %d, %t, want %s, %d, %t", tt.name, enum, value, ok, tt.enum, tt.value, tt.ok)
+		}
 	}
 }
 

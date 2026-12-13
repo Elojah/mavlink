@@ -79,7 +79,10 @@ func newPkg(f *file, ref string) (*pkg, error) {
 
 // checkNames fails on two definitions with the same Go name in the package, or in a struct.
 func (p *pkg) checkNames() error {
-	seen := map[string]string{"Dialect": "the dialect", "Version": "the version", "dialect": "the dialect"}
+	seen := map[string]string{
+		"Dialect": "the dialect", "Version": "the version", "dialect": "the dialect",
+		"AppendText": "the text form", "AppendJSON": "the JSON form", "Lookup": "the lookup of entries",
+	}
 	add := func(goName, what string) error {
 		if prev, ok := seen[goName]; ok {
 			return fmt.Errorf("%s: %s and %s are both %s: %w", p.f.name, prev, what, goName, errCollision)
@@ -121,6 +124,7 @@ func (p *pkg) generate() (map[string][]byte, error) {
 		"messages.go": p.messages,
 		"enums.go":    p.enumsFile,
 		"dialect.go":  p.dialect,
+		"text.go":     p.text,
 	} {
 		p.imported = map[string]bool{}
 		var b bytes.Buffer

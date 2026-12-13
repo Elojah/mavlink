@@ -17,11 +17,12 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
-          # The library has no dependency, so no go.sum: bench/, a nested module, has gomavlib's.
+          # The library has no dependency, so no go.sum: bench/ and the commands, nested modules, have theirs.
           cache-dependency-path: |
             go.mod
             tools/mavgen/go.mod
             bench/go.sum
+            cmd/*/go.sum
 
       # Pinned, so that lint results are the same locally and in CI. The Makefile uses ./bin/golangci-lint when present.
       - name: Install golangci-lint
